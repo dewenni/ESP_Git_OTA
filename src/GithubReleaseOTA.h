@@ -116,6 +116,9 @@
 
             GithubRelease getLatestRelease();
 
+            // Read only the fields needed to identify and install an update.
+            GithubRelease getLatestReleaseMetadata();
+
             GithubRelease getReleaseByTagName(const char* tagName);
 
             // Borrowed result: keep release alive and free only the owning release.
@@ -137,8 +140,10 @@
             void setProgressCallback(void (*callback)(int)) { this->progressCallback = callback; }
 
         private:
-            String connectGithub(const char* url, int *code);
-            GithubRelease makeRelease(const String& payload);
+            bool beginGithub(HTTPClient& client, const char* url, const char* accept);
+            bool readGithubJson(const char* url, JsonDocument& document, const JsonDocument* filter = nullptr);
+            GithubRelease readRelease(const char* urlFormat, const char* tagName, bool metadataOnly);
+            GithubRelease makeRelease(JsonObjectConst releases);
     };
 
 #endif // __GITHUB_RELEASE_OTA_H__

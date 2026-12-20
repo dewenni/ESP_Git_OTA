@@ -116,6 +116,102 @@ static void parsingAndOwnership() {
     assert(ota.getReleaseTagList().empty());
 }
 
+static void releaseStreaming() {
+    reset();
+    GithubReleaseOTA ota("owner", "repo");
+    Fake::state.json = "{\"body\":\"" + std::string(66000, 'x') + "\"," + (releaseJson + 1);
+    Fake::state.jsonLength = -1; // The connection closes after the response.
+    Fake::state.jsonChunkDelay = 2;
+    auto release = ota.getLatestReleaseMetadata();
+    assert(Fake::state.http10 && Fake::state.jsonPosition == Fake::state.json.size());
+    assert(Fake::state.now > 0 && Fake::state.httpEndCalls == 1);
+    assert(release.tag_name && strcmp(release.tag_name, "v1.2.3") == 0);
+    assert(release.body == nullptr && release.author.empty());
+    assert(release.html_url && release.assets.size() == 2);
+    assert(release.assets[0].uploader.empty());
+    assert(ota.flashFirmware(release, "firmware.bin") == OTA_SUCCESS);
+    assert(!Fake::state.http10 && Fake::state.redirectMode == HTTPC_STRICT_FOLLOW_REDIRECTS);
+    ota.freeRelease(release);
+
+    reset();
+    Fake::state.json = String(std::string(releaseJson) + "\r\n");
+    release = ota.getLatestRelease();
+    assert(release.tag_name && Fake::state.jsonPosition == Fake::state.json.size());
+    ota.freeRelease(release);
+
+    reset();
+    Fake::state.json = releaseJson;
+    Fake::state.jsonLength = static_cast<int>(Fake::state.json.size()) + 8;
+    empty(ota.getLatestRelease());
+    assert(Fake::state.errors.back().find("invalid or incomplete HTTP body") != std::string::npos);
+
+    reset();
+    Fake::state.json = String(std::string(releaseJson) + "unexpected");
+    empty(ota.getLatestRelease());
+    assert(Fake::state.errors.back().find("invalid or incomplete HTTP body") != std::string::npos);
+
+    reset();
+    Fake::state.json = releaseJson;
+    Fake::state.stopAfter = 64;
+    Fake::state.disconnected = true;
+    empty(ota.getLatestRelease());
+    assert(Fake::state.errors.back().find("IncompleteInput (received 64 bytes") != std::string::npos);
+    assert(Fake::state.httpEndCalls == 1);
+
+    reset();
+    Fake::state.json = releaseJson;
+    Fake::state.now = UINT32_MAX - 100;
+    Fake::state.stopAfter = 64;
+    empty(ota.getLatestReleaseMetadata());
+    assert(Fake::state.errors.back().find("read timeout") != std::string::npos);
+    assert(Fake::state.now < 5000 && Fake::state.httpEndCalls == 1);
+
+    reset();
+    empty(ota.getLatestRelease());
+    assert(Fake::state.errors.back().find("EmptyInput (received 0 bytes") != std::string::npos);
+    Fake::state.httpCode = -1;
+    empty(ota.getLatestRelease());
+    assert(Fake::state.errors.back().find("request failed: -1") != std::string::npos);
+
+    reset();
+    Fake::state.json = releaseJson;
+    Fake::state.transferEncoding = "chunked";
+    empty(ota.getLatestRelease());
+    assert(Fake::state.jsonPosition == 0);
+    assert(Fake::state.errors.back().find("Unsupported release Transfer-Encoding") != std::string::npos);
+}
+
+static void tlsConfiguration() {
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+    const int expectedBundleCalls = 1;
+#else
+    const int expectedBundleCalls = 0;
+#endif
+    GithubReleaseOTA ota("owner", "repo");
+    reset();
+    Fake::state.json = releaseJson;
+    auto release = ota.getLatestRelease();
+    assert(release.tag_name && Fake::state.caCalls == 0);
+    assert(Fake::state.bundleCalls == expectedBundleCalls);
+    ota.freeRelease(release);
+
+    reset();
+    assert(ota.flashByAssetId(42, U_FLASH) == OTA_SUCCESS);
+    assert(Fake::state.caCalls == 0 && Fake::state.bundleCalls == expectedBundleCalls);
+
+    ota.setCa("custom CA");
+    reset();
+    Fake::state.json = releaseJson;
+    release = ota.getLatestRelease();
+    assert(release.tag_name && Fake::state.caCalls == 1 && Fake::state.ca == "custom CA");
+    assert(Fake::state.bundleCalls == 0);
+    ota.freeRelease(release);
+
+    reset();
+    assert(ota.flashByAssetId(42, U_FLASH) == OTA_SUCCESS);
+    assert(Fake::state.caCalls == 1 && Fake::state.ca == "custom CA" && Fake::state.bundleCalls == 0);
+}
+
 static void allocationFailuresAndClear() {
     reset();
     GithubReleaseOTA ota("owner", "repo");
@@ -242,9 +338,14 @@ int main() {
     static_assert(!std::is_copy_assignable<GithubReleaseOTA>::value, "client must not copy owning pointers");
     parsingAndOwnership();
     assert(allocations.empty());
+    releaseStreaming();
+    assert(allocations.empty());
+    tlsConfiguration();
+    assert(allocations.empty());
     allocationFailuresAndClear();
     assert(allocations.empty());
     downloads();
     assert(allocations.empty());
-    std::cout << "PASS: parsing, ownership, allocation failures, authentication, OTA success and error paths\n";
+    std::cout << "PASS: Arduino " << ESP_ARDUINO_VERSION_MAJOR
+              << ", streamed metadata, TLS configuration, ownership, allocation failures and OTA\n";
 }

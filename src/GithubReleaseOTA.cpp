@@ -1,5 +1,97 @@
 #include <GithubReleaseOTA.h>
+#include <esp_arduino_version.h>
+#include <algorithm>
 #include <utility>
+
+namespace {
+constexpr uint16_t RELEASE_READ_TIMEOUT_MS = 5000;
+
+bool checkGithubResponse(HTTPClient& http, const char* request) {
+    const int status = http.GET();
+    if (status == HTTP_CODE_OK) return true;
+
+    if (status < 0) {
+        ESP_LOGE("GithubReleaseOTA", "%s request failed: %d (%s)", request, status,
+                 HTTPClient::errorToString(status).c_str());
+    } else {
+        ESP_LOGE("GithubReleaseOTA", "%s request returned HTTP %d", request, status);
+    }
+    return false;
+}
+
+// ArduinoJson pulls bytes as needed. Buffer a small block so the parser
+// does not have to read through the TLS client one byte at a time.
+class ReleaseBodyReader {
+public:
+    ReleaseBodyReader(HTTPClient& http, Stream& stream, int expected)
+        : http(http), stream(stream), expected(expected) {}
+
+    int read() {
+        if (offset == availableBytes && !refill()) return -1;
+        return buffer[offset++];
+    }
+
+    size_t readBytes(char* output, size_t length) {
+        size_t copied = 0;
+        while (copied < length) {
+            if (offset == availableBytes && !refill()) break;
+            const size_t count = std::min(length - copied, availableBytes - offset);
+            memcpy(output + copied, buffer + offset, count);
+            copied += count;
+            offset += count;
+        }
+        return copied;
+    }
+
+    bool finish() {
+        // The JSON parser stops at the closing brace or bracket. Check any
+        // remaining bytes for whitespace and verify the declared length.
+        for (int byte = read(); byte >= 0; byte = read()) {
+            if (byte != ' ' && byte != '\t' && byte != '\r' && byte != '\n') return false;
+        }
+        return !timedOut && (expected < 0 || received == static_cast<size_t>(expected));
+    }
+
+    size_t bytesReceived() const { return received; }
+    bool readTimedOut() const { return timedOut; }
+
+private:
+    bool refill() {
+        size_t limit = sizeof(buffer);
+        if (expected >= 0) {
+            const size_t remaining = static_cast<size_t>(expected) - received;
+            if (remaining == 0) return false;
+            limit = std::min(limit, remaining);
+        }
+        const uint32_t started = millis();
+        do {
+            const int ready = stream.available();
+            if (ready > 0) {
+                const size_t count = stream.readBytes(buffer, std::min(limit, static_cast<size_t>(ready)));
+                if (count > 0) {
+                    offset = 0;
+                    availableBytes = count;
+                    received += count;
+                    return true;
+                }
+            }
+            if (!http.connected()) return false;
+            delay(1);
+        } while (static_cast<uint32_t>(millis() - started) < RELEASE_READ_TIMEOUT_MS);
+        timedOut = true;
+        return false;
+    }
+
+    HTTPClient& http;
+    Stream& stream;
+    const int expected;
+    uint8_t buffer[256];
+    size_t offset = 0;
+    size_t availableBytes = 0;
+    size_t received = 0;
+    bool timedOut = false;
+};
+} // namespace
 
 /**
  * @brief Construct a new Github Release OTA object
@@ -74,7 +166,7 @@ void GithubReleaseOTA::setCa(const char* ca) {
  * @return `String` Latest release tag
  */
 String GithubReleaseOTA::getLatestReleaseTag() {
-    GithubRelease release = getLatestRelease();
+    GithubRelease release = getLatestReleaseMetadata();
     String tag = "";
     if (release.tag_name != NULL) tag = release.tag_name;
     freeRelease(release);
@@ -88,28 +180,21 @@ String GithubReleaseOTA::getLatestReleaseTag() {
  */
 std::vector<String> GithubReleaseOTA::getReleaseTagList() {
     std::vector<String> tags;
+    if (this->releaseUrl == nullptr) return tags;
 
-    if (releaseUrl != NULL) {
-        int code = 0;
-        String payload = connectGithub(this->releaseUrl, &code);
-        if (code == HTTP_CODE_OK) {
-            JsonDocument releasesList;
-            if (deserializeJson(releasesList, payload.c_str()) || !releasesList.is<JsonArray>()) {
-                ESP_LOGE("GithubReleaseOTA", "Invalid release list JSON");
-                return tags;
-            }
-
-            JsonArray releases = releasesList.as<JsonArray>();
-
-            for (JsonObjectConst release : releases) {
-                const char* tag = release["tag_name"];
-                if (tag != NULL && tag[0] != '\0') tags.push_back(String(tag));
-            }
-
-            releasesList.clear();
-        }
+    JsonDocument filter;
+    filter[0]["tag_name"] = true;
+    JsonDocument releases;
+    if (!readGithubJson(this->releaseUrl, releases, &filter)) return tags;
+    if (!releases.is<JsonArrayConst>()) {
+        ESP_LOGE("GithubReleaseOTA", "Expected an array of GitHub releases");
+        return tags;
     }
 
+    for (JsonObjectConst release : releases.as<JsonArrayConst>()) {
+        const char* tag = release["tag_name"];
+        if (tag != nullptr && tag[0] != '\0') tags.push_back(String(tag));
+    }
     return tags;
 }
 
@@ -119,24 +204,11 @@ std::vector<String> GithubReleaseOTA::getReleaseTagList() {
  * @return `GithubRelease` Github Release Object
  */
 GithubRelease GithubReleaseOTA::getLatestRelease() {
-    GithubRelease release{};
-    if (this->releaseUrl == NULL) return release;
+    return readRelease(GITHUB_API_LATEST_RELEASE_URL, nullptr, false);
+}
 
-    int urlSize = snprintf(NULL, 0, GITHUB_API_LATEST_RELEASE_URL, this->releaseUrl) + 1;
-    char* url = (char*)malloc(urlSize);
-
-    if (url != NULL) {
-        snprintf(url, urlSize, GITHUB_API_LATEST_RELEASE_URL, this->releaseUrl);
-        int code = 0;
-        String payload = connectGithub(url, &code);
-        free(url);
-
-        if (code == HTTP_CODE_OK) {
-            release = makeRelease(payload);
-        }
-    }
-
-    return release;
+GithubRelease GithubReleaseOTA::getLatestReleaseMetadata() {
+    return readRelease(GITHUB_API_LATEST_RELEASE_URL, nullptr, true);
 }
 
 /**
@@ -146,24 +218,8 @@ GithubRelease GithubReleaseOTA::getLatestRelease() {
  * @return `GithubRelease` Github Release Object
  */
 GithubRelease GithubReleaseOTA::getReleaseByTagName(const char* tagName) {
-    GithubRelease release{};
-
-    if (this->releaseUrl == NULL || tagName == NULL || tagName[0] == '\0') {
-        return release;
-    }
-
-    int urlSize = snprintf(NULL, 0, GITHUB_API_TAGS_RELEASE_URL, this->releaseUrl, tagName) + 1;
-    char* url = (char*)malloc(urlSize);
-
-    if (url != NULL) {
-        snprintf(url, urlSize, GITHUB_API_TAGS_RELEASE_URL, this->releaseUrl, tagName);
-        int code = 0;
-        String payload = connectGithub(url, &code);
-        free(url);
-        if (code == HTTP_CODE_OK) release = makeRelease(payload);
-    }
-
-    return release;
+    if (tagName == nullptr || tagName[0] == '\0') return {};
+    return readRelease(GITHUB_API_TAGS_RELEASE_URL, tagName, false);
 }
 
 /**
@@ -251,23 +307,14 @@ int GithubReleaseOTA::flashByAssetId(int assetId, int flashType) {
     snprintf(url, urlSize, GITHUB_API_RELEASE_ASSETS_URL, this->releaseUrl, String(assetId).c_str());
 
     HTTPClient client;
-    if (!(this->ca != NULL ? client.begin(url, this->ca) : client.begin(url))) {
-        free(url);
-        return OTA_CONNECT_ERROR;
-    }
+    const bool ready = beginGithub(client, url, GITHUB_API_RELEASE_ASSETS_ACCEPT_OCTET_STREAM);
+    free(url);
+    if (!ready) return OTA_CONNECT_ERROR;
 
-    if (token != NULL) {
-        client.setAuthorizationType("Bearer");
-        client.setAuthorization(token);
-    }
     client.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-    client.addHeader("Accept", GITHUB_API_RELEASE_ASSETS_ACCEPT_OCTET_STREAM);
-    client.addHeader("X-GitHub-Api-Version", X_GITHUB_API_VERSION);
 
-    if (client.GET() != HTTP_CODE_OK) {
-        ESP_LOGE("GithubReleaseOTA", "Failed to connect to GitHub API");
+    if (!checkGithubResponse(client, "Firmware asset")) {
         client.end();
-        free(url);
         return OTA_CONNECT_ERROR;
     }
 
@@ -275,7 +322,6 @@ int GithubReleaseOTA::flashByAssetId(int assetId, int flashType) {
     if (size <= 0 || !Update.begin(static_cast<size_t>(size), flashType)) {
         ESP_LOGE("GithubReleaseOTA", "Failed to begin OTA update");
         client.end();
-        free(url);
         return OTA_BEGIN_ERROR;
     }
 
@@ -296,7 +342,6 @@ int GithubReleaseOTA::flashByAssetId(int assetId, int flashType) {
             ESP_LOGE("GithubReleaseOTA", "OTA download interrupted or timed out");
             Update.abort();
             client.end();
-            free(url);
             return OTA_WRITE_ERROR;
         }
         if (available > 0) {
@@ -307,7 +352,6 @@ int GithubReleaseOTA::flashByAssetId(int assetId, int flashType) {
                     ESP_LOGE("GithubReleaseOTA", "Error writing chunk");
                     Update.abort();
                     client.end();
-                    free(url);
                     return OTA_WRITE_ERROR;
                 }
                 written += readSize;
@@ -330,13 +374,11 @@ int GithubReleaseOTA::flashByAssetId(int assetId, int flashType) {
         ESP_LOGE("GithubReleaseOTA", "Failed to end OTA update");
         Update.abort();
         client.end();
-        free(url);
         return OTA_END_ERROR;
     }
 
     ESP_LOGI("GithubReleaseOTA", "OTA update successful");
     client.end();
-    free(url);
     return OTA_SUCCESS;
 }
 
@@ -414,46 +456,109 @@ void GithubReleaseOTA::freeAuthor(GithubAuthor& author) {
     author = {};
 }
 
-/**
- * @brief Connect to Github Release API
- *
- * @param url `const char*` Github Repo URL
- * @param code `int` HTTP code
- * @return `String` payload
- */
-String GithubReleaseOTA::connectGithub(const char* url, int* code) {
-    HTTPClient http;
-    *code = 0;
-    if (url == NULL || !(this->ca != NULL ? http.begin(url, this->ca) : http.begin(url))) return String();
-    http.addHeader("Accept", GITHUB_API_RELEASE_ASSETS_ACCEPT_JSON);
+bool GithubReleaseOTA::beginGithub(HTTPClient& http, const char* url, const char* accept) {
+    if (!(this->ca != nullptr ? http.begin(url, this->ca) : http.begin(url))) {
+        ESP_LOGE("GithubReleaseOTA", "Failed to initialize HTTPS request");
+        return false;
+    }
+
+#if ESP_ARDUINO_VERSION_MAJOR >= 4
+    if (this->ca == nullptr) {
+#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE) && CONFIG_MBEDTLS_CERTIFICATE_BUNDLE
+        http.useBuiltinCACertBundle();
+#else
+        ESP_LOGE("GithubReleaseOTA", "HTTPS requires a CA certificate when the built-in bundle is disabled");
+        return false;
+#endif
+    }
+#endif
+
+    http.addHeader("Accept", accept);
     http.addHeader("X-GitHub-Api-Version", X_GITHUB_API_VERSION);
-    if (this->token != NULL) {
+    if (this->token != nullptr) {
         http.setAuthorizationType("Bearer");
         http.setAuthorization(this->token);
     }
-
-    *code = http.GET();
-    String payload = *code == HTTP_CODE_OK ? http.getString() : String();
-
-    http.end();
-
-    return payload;
+    return true;
 }
 
-/**
- * @brief Make release object
- *
- * @param payload `String` Github Release JSON payload
- * @return `GithubRelease` Github Release Object
- */
-GithubRelease GithubReleaseOTA::makeRelease(const String& payload) {
-    GithubRelease githubRelease{};
+bool GithubReleaseOTA::readGithubJson(const char* url, JsonDocument& document, const JsonDocument* filter) {
+    if (filter != nullptr && filter->overflowed()) {
+        ESP_LOGE("GithubReleaseOTA", "Failed to allocate release JSON filter");
+        return false;
+    }
+    HTTPClient http;
+    // getStream() exposes the response without the HTTP chunk decoder.
+    // Request HTTP/1.0 to receive a body with content length or close framing.
+    http.useHTTP10(true);
+    http.setTimeout(RELEASE_READ_TIMEOUT_MS);
+    if (!beginGithub(http, url, GITHUB_API_RELEASE_ASSETS_ACCEPT_JSON)) return false;
+
+    const char* encodingHeaders[] = {"Transfer-Encoding", "Content-Encoding"};
+    http.collectHeaders(encodingHeaders, 2);
+    if (!checkGithubResponse(http, "Release metadata")) {
+        http.end();
+        return false;
+    }
+    for (const char* name : encodingHeaders) {
+        const String encoding = http.header(name);
+        if (encoding.length() > 0 && !encoding.equalsIgnoreCase("identity")) {
+            ESP_LOGE("GithubReleaseOTA", "Unsupported release %s: %s", name, encoding.c_str());
+            http.end();
+            return false;
+        }
+    }
+
+    const int expected = http.getSize();
+    ReleaseBodyReader body(http, http.getStream(), expected);
+    const DeserializationError error = filter != nullptr
+        ? deserializeJson(document, body, DeserializationOption::Filter(*filter))
+        : deserializeJson(document, body);
+    const bool complete = !error && body.finish();
+    const unsigned received = static_cast<unsigned>(body.bytesReceived());
+    const bool timedOut = body.readTimedOut();
+
+    http.end();
+    if (!complete) {
+        const char* reason = error ? error.c_str() : "invalid or incomplete HTTP body";
+        ESP_LOGE("GithubReleaseOTA", "Release JSON failed: %s%s (received %u bytes, Content-Length %d)",
+                 reason, timedOut ? ", read timeout" : "", received, expected);
+    }
+    return complete;
+}
+
+GithubRelease GithubReleaseOTA::readRelease(const char* urlFormat, const char* tagName, bool metadataOnly) {
+    if (this->releaseUrl == nullptr) return {};
+    const int urlSize = snprintf(nullptr, 0, urlFormat, this->releaseUrl, tagName) + 1;
+    char* url = static_cast<char*>(malloc(urlSize));
+    if (url == nullptr) {
+        ESP_LOGE("GithubReleaseOTA", "Failed to allocate release request URL");
+        return {};
+    }
+    snprintf(url, urlSize, urlFormat, this->releaseUrl, tagName);
+
     JsonDocument releases;
-    if (deserializeJson(releases, payload.c_str()) || !releases.is<JsonObject>() ||
+    JsonDocument filter;
+    if (metadataOnly) {
+        filter["tag_name"] = true;
+        filter["html_url"] = true;
+        auto asset = filter["assets"][0].to<JsonObject>();
+        asset["id"] = true;
+        asset["name"] = true;
+        asset["browser_download_url"] = true;
+    }
+    const bool read = readGithubJson(url, releases, metadataOnly ? &filter : nullptr);
+    free(url);
+    return read ? makeRelease(releases.as<JsonObjectConst>()) : GithubRelease{};
+}
+
+GithubRelease GithubReleaseOTA::makeRelease(JsonObjectConst releases) {
+    GithubRelease githubRelease{};
+    if (releases.isNull() ||
         !releases["tag_name"].is<const char*>() ||
         releases["tag_name"].as<const char*>()[0] == '\0' ||
-        !releases["assets"].is<JsonArray>()) {
-        ESP_LOGE("GithubReleaseOTA", "Invalid release JSON");
+        !releases["assets"].is<JsonArrayConst>()) {
+        ESP_LOGE("GithubReleaseOTA", "Invalid release metadata: expected tag_name and assets");
         return githubRelease;
     }
 
@@ -511,11 +616,11 @@ GithubRelease GithubReleaseOTA::makeRelease(const String& payload) {
 
         return githubAuthor;
     };
-    if (releases["author"].is<JsonObject>()) {
+    if (releases["author"].is<JsonObjectConst>()) {
         githubRelease.author.push_back(parseAuthor(releases["author"].as<JsonObjectConst>()));
     }
 
-    JsonArray assets = releases["assets"].as<JsonArray>();
+    JsonArrayConst assets = releases["assets"].as<JsonArrayConst>();
     bool invalidAsset = false;
     for (JsonObjectConst asset : assets) {
         const char* name = asset["name"];
@@ -549,8 +654,6 @@ GithubRelease GithubReleaseOTA::makeRelease(const String& payload) {
         ESP_LOGE("GithubReleaseOTA", "Incomplete release data");
         freeRelease(githubRelease);
     }
-
-    releases.clear();
 
     return githubRelease;
 }

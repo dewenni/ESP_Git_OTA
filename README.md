@@ -28,7 +28,7 @@ Add the following line to your `platformio.ini` file:
 
 ```ini
 lib_deps =
-    https://github.com/dewenni/ESP_Git_OTA.git#v0.0.3
+    https://github.com/dewenni/ESP_Git_OTA.git#v0.0.4
 ```
 
 This pins the tested library version. The upstream project is
@@ -57,11 +57,11 @@ void setup() {
 
     // Setup WiFi connection...
 
-    // Optionally enable HTTPS certificate verification with a PEM CA certificate
+    // Optionally configure a PEM CA certificate
     // ota.setCa(PEM_CA_CERT);
 
-    // Get the latest release from GitHub
-    release = ota.getLatestRelease();
+    // Get the release fields required for the version check and OTA
+    release = ota.getLatestReleaseMetadata();
 
     // Check if the latest release is newer than the current version
     if (release.tag_name != NULL) {
@@ -138,10 +138,12 @@ const char* PEM_CA_CERT = \
 ota.setCa(PEM_CA_CERT);
 ```
 
-Without `setCa()`, HTTPS connections do **not** verify the server certificate.
-Pass a trusted PEM CA certificate to enable verification; the device must also
-have a valid clock for certificate validity checks. `setCa(nullptr)` or
-`setCa("")` removes a configured CA. A failed CA allocation keeps the previous CA.
+On Arduino-ESP32 4, GitHub requests use the core's built-in CA bundle by
+default. Pass a trusted PEM CA certificate to override it or when the bundle
+is disabled. On Arduino-ESP32 3, configure a CA to enable server certificate
+verification. The device needs a valid clock when verifying certificates.
+`setCa(nullptr)` or `setCa("")` restores the core-specific default. A failed
+CA allocation keeps the previous CA.
 
 ### 🏷️Get Tag
 
@@ -171,12 +173,22 @@ for (String tag : tags) {
 - `Returns`:
   - [`GithubRelease`](#githubrelease): Latest release
 
+#### `GithubRelease getLatestReleaseMetadata()` Get the fields needed for an OTA check
+
+This method returns the release tag and web URL, plus each asset's ID, name
+and download URL. Use it for version checks and with `flashFirmware()` or
+`flashSpiffs()`. Release notes and author details are skipped while reading.
+
 #### ✨`GithubRelease getReleaseByTagName(const char* tagName)` Get release by tag name
 
 - `Parameters`:
   - `tagName` - `const char*`: Tag name
 - `Returns`:
   - [`GithubRelease`](#githubrelease): Release
+
+Release queries read JSON directly from the HTTP response. Use
+`getLatestRelease()` or `getReleaseByTagName()` when the caller needs the full
+release details. Free returned releases with `freeRelease()` in either case.
 
 ### 📦️Get Asset ([`GithubReleaseAsset`](#githubreleaseasset) Object)
 
